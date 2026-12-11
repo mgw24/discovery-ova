@@ -8,12 +8,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Bash syntax
+      - name: Validate current release
+        shell: bash
         run: |
+          set -euo pipefail
+          version=$(sed -n 's/^VERSION="\([0-9][0-9.]*\)"$/\1/p' discovery-ova-install.sh)
+          test -n "$version"
+          versioned="discovery-ova-install-v$version.sh"
           bash -n discovery-ova-bootstrap.sh
           bash -n discovery-ova-install.sh
-          bash -n discovery-ova-install-v0.8.3.sh
-      - name: Verify candidate and checksum
-        run: |
-          cmp discovery-ova-install.sh discovery-ova-install-v0.8.3.sh
-          grep -E '  discovery-ova-install(-v0\.8\.3)?\.sh$' SHA256SUMS | sha256sum -c -
+          bash -n "$versioned"
+          cmp discovery-ova-install.sh "$versioned"
+          awk -v v="$versioned" '$2=="discovery-ova-install.sh" || $2==v' SHA256SUMS > /tmp/current-sums
+          test "$(wc -l < /tmp/current-sums)" -eq 2
+          sha256sum -c /tmp/current-sums

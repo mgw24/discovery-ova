@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.8.3 (2026-12-11)
+# Version: 0.8.4 (2026-12-11)
 # Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
@@ -11,7 +11,7 @@ IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.8.3"
+VERSION="0.8.4"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -292,8 +292,9 @@ discovery_local_management_ok() {
 discovery_capture_path_ok() {
   local dev="$1"
   [[ -e "/sys/class/net/$dev" ]] || return 1
-  ! ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q . || return 1
-  ! ip -4 route show default dev "$dev" 2>/dev/null | grep -q '^default ' || return 1
+  ! ip -o addr show dev "$dev" 2>/dev/null | grep -q . || return 1
+  ! ip -4 route show dev "$dev" 2>/dev/null | grep -q . || return 1
+  ! ip -6 route show dev "$dev" 2>/dev/null | grep -q . || return 1
   ip -details link show "$dev" 2>/dev/null | grep -qw PROMISC
 }
 discovery_network_diagnostics() {
@@ -349,7 +350,7 @@ Usage:
   sudo bash $0 seal          Clean unique guest identity before template export
   sudo bash $0 discover      Read-only discovery report
 
-SSH installation preserves existing management networking. Use tmux and ensure the dedicated capture NIC is persistently addressless before installing.
+SSH installation preserves management configuration. Simple Netplan/networkd capture DHCP can be disabled with timed rollback and confirmation.
 EOF
 }
 
@@ -582,7 +583,7 @@ install_packages() {
     ca-certificates curl gnupg jq openssl apache2-utils \
     netplan.io nginx rsyslog avahi-daemon tmux \
     nmap tcpdump ethtool iproute2 iputils-ping dnsutils iperf3 lldpd \
-    python3 python3-flask gunicorn sqlite3 \
+    python3 python3-yaml python3-flask gunicorn sqlite3 \
     ufw openssh-server tar gzip xz-utils rsync \
     util-linux systemd-timesyncd
 
@@ -685,17 +686,126 @@ EOF
   chmod 0644 /etc/issue.d/discovery-ova.issue
 }
 
+# Recover the original SSH connection even when sudo or tmux cleared its environment.
+install_ssh_connection() {
+  local pid=$$ entry value
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then printf '%s\n' "$SSH_CONNECTION"; return; fi
+  while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )); do
+    if [[ -r "/proc/$pid/environ" ]]; then
+      value="$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^SSH_CONNECTION=//p' | head -n1 || true)"
+      if [[ -n "$value" ]]; then printf '%s\n' "$value"; return; fi
+    fi
+    pid="$(ps -o ppid= -p "$pid" | tr -d ' ' || true)"
+  done
+}
+verify_install_ssh_path() {
+  local connection client cport server sport route
+  connection="$(install_ssh_connection)"
+  if [[ -z "$connection" ]]; then
+    # A tmux server may have no SSH ancestor; refuse ambiguous remote changes.
+    [[ -z "${TMUX:-}" ]] || return 1
+    [[ "$(who -m 2>/dev/null || true)" != *'('* ]] || return 1
+    return 1
+  fi
+  IFS=' ' read -r client cport server sport <<< "$connection"
+  [[ -n "$client" && -n "$server" ]] || return 1
+  ip -o addr show dev "$MGMT_IF" | awk -v a="$server" '{split($4,b,"/"); if(b[1]==a) found=1} END{exit !found}' || return 1
+  route="$(ip route get "$client" from "$server" 2>/dev/null)" || return 1
+  awk -v d="$MGMT_IF" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) ok=1} END{exit !ok}' <<< "$route"
+}
+prepare_capture_netplan() {
+  local override=/etc/netplan/99-discovery-capture.yaml work unit before after answer
+  # Only automate simple Netplan/networkd Ethernet definitions. Fail closed on other layouts.
+  systemctl is-active --quiet systemd-networkd || die "Automatic capture preparation currently requires active systemd-networkd."
+  command -v netplan >/dev/null || die "Netplan required for automatic capture preparation."
+  verify_install_ssh_path || die "Cannot verify SSH is using management NIC. Connect directly to its address and preserve SSH_CONNECTION via sudo."
+  work="$(mktemp -d /var/lib/discovery-ova/capture-rollback.XXXXXX)"
+  chmod 700 "$work"
+  netplan get > "$work/before.yaml"
+  python3 - "$work/before.yaml" "$MGMT_IF" "$CAPTURE_IF" <<'PY_CHECK'
+import sys,yaml
+cfg=yaml.safe_load(open(sys.argv[1]))['network']
+mgmt,cap=sys.argv[2:]
+eth=cfg.get('ethernets',{})
+assert mgmt in eth and cap in eth, 'Require interface-named Netplan entries'
+assert not any(cfg.get(k) for k in ('bridges','bonds','vlans','tunnels','vrfs','wifis')), 'Complex network topology: manual capture preparation required'
+c=eth[cap]
+assert c.get('renderer',cfg.get('renderer','networkd'))=='networkd', 'Capture renderer must be networkd'
+assert eth[mgmt].get('renderer',cfg.get('renderer','networkd'))=='networkd', 'Management renderer must be networkd'
+assert not any(c.get(k) for k in ('addresses','routes','routing-policy','gateway4','gateway6','nameservers','match','set-name')), 'Capture entry must be simple DHCP-only'
+PY_CHECK
+  [[ ! -e "$override" ]] || die "Capture override already exists; inspect it before retrying."
+  printf '%s\n' "$CAPTURE_IF" > "$work/interface"
+  cat > "$work/rollback.sh" <<'ROLLBACK'
+#!/usr/bin/env bash
+set -eu
+work="$1"
+rm -f /etc/netplan/99-discovery-capture.yaml
+netplan generate
+networkctl reload
+networkctl reconfigure "$(cat "$work/interface")"
+ROLLBACK
+  chmod 700 "$work/rollback.sh"
+  unit="discovery-ova-capture-rollback-$(date +%s)"
+  systemd-run --unit="$unit" --on-active=180s /bin/bash "$work/rollback.sh" "$work" >/dev/null
+  cat > "$override" <<EOF
+network:
+  version: 2
+  ethernets:
+    $CAPTURE_IF:
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      link-local: []
+      optional: true
+EOF
+  chmod 600 "$override"
+  netplan get > "$work/after.yaml"
+  if ! python3 - "$work/before.yaml" "$work/after.yaml" "$CAPTURE_IF" <<'PY_COMPARE'
+import sys,yaml
+a,b=(yaml.safe_load(open(p)) for p in sys.argv[1:3])
+for x in (a,b): x['network']['ethernets'].pop(sys.argv[3])
+assert a==b, 'Non-capture network configuration changed'
+PY_COMPARE
+  then
+    /bin/bash "$work/rollback.sh" "$work"
+    systemctl stop "$unit.timer"
+    die "Netplan override changed non-capture settings."
+  fi
+  if ! netplan generate || ! networkctl reload || ! networkctl reconfigure "$CAPTURE_IF"; then
+    die "Capture reconfiguration failed; independent rollback remains armed."
+  fi
+  local attempt
+  for attempt in {1..10}; do
+    if ! ip -o addr show dev "$CAPTURE_IF" | grep -q . &&
+       ! ip -4 route show dev "$CAPTURE_IF" | grep -q . &&
+       ! ip -6 route show dev "$CAPTURE_IF" | grep -q .; then break; fi
+    sleep 2
+  done
+  ip link set dev "$CAPTURE_IF" up promisc on
+  discovery_capture_path_ok "$CAPTURE_IF" && verify_install_ssh_path &&
+    discovery_management_path_ok "$MGMT_IF" || die "Network validation failed; rollback remains armed."
+  echo "Capture NIC configured. Verify this SSH session is responsive."
+  if ! read -r -t 60 -p "Type YES to keep capture configuration (rollback otherwise): " answer || [[ "$answer" != YES ]]; then
+    die "Capture configuration not confirmed; independent rollback remains armed."
+  fi
+  verify_install_ssh_path || die "SSH validation failed; rollback remains armed."
+  systemctl is-active --quiet "$unit.timer" || die "Rollback timer no longer active; inspect configuration."
+  systemctl stop "$unit.timer"
+  discovery_capture_path_ok "$CAPTURE_IF" || die "Capture state changed; inspect configuration."
+  log "Capture-only Netplan override confirmed; management definition preserved."
+}
+
 configure_networkmanager() {
   stage 2 "Preserve management networking; verify passive capture"
   install_network_validation_library
   source /usr/local/libexec/discovery-ova-network-common
   [[ "$MGMT_IF" != "$CAPTURE_IF" ]] || die "Management and capture interfaces must differ."
   discovery_management_path_ok "$MGMT_IF" || die "Management path is unhealthy; no network changes applied."
-  # Do not flush addresses, routes, apply Netplan, or switch renderers.
-  if ip -o addr show dev "$CAPTURE_IF" scope global | grep -q . ||
-     ip -4 route show default dev "$CAPTURE_IF" | grep -q . ||
-     ip -6 route show default dev "$CAPTURE_IF" | grep -q .; then
-    die "Capture NIC has Layer-3 configuration. Configure it as addressless in the existing network backend before retrying. Management configuration was not changed."
+  if ip -o addr show dev "$CAPTURE_IF" | grep -q . ||
+     ip -4 route show dev "$CAPTURE_IF" | grep -q . ||
+     ip -6 route show dev "$CAPTURE_IF" | grep -q .; then
+    prepare_capture_netplan
   fi
   write_file /usr/local/sbin/discovery-ova-network 0750 root:discovery-ova <<'EOF'
 #!/usr/bin/env bash

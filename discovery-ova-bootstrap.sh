@@ -89,5 +89,5 @@ echo
 if [[ $EUID -eq 0 ]]; then
   exec "$DOWNLOADED_SCRIPT" "$INSTALL_ACTION"
 else
-  exec sudo "$DOWNLOADED_SCRIPT" "$INSTALL_ACTION"
+  exec sudo --preserve-env=SSH_CONNECTION,TMUX "$DOWNLOADED_SCRIPT" "$INSTALL_ACTION"
 fi
