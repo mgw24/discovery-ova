@@ -6,7 +6,7 @@ A self-hosted network and infrastructure discovery, monitoring, diagnostics, pac
 
 Discovery-OVA is experimental software developed with significant assistance from AI, including OpenAI's ChatGPT. AI assists with architecture, code, troubleshooting, configuration and documentation. The software may contain errors, vulnerabilities or unintended behavior and has not undergone independent security auditing. Review the source, test in an isolated non-production environment, keep backups and console access, and use appropriate credentials and network security controls. Provided as-is, without guarantees of functionality, reliability, security or suitability. This is not an official OpenAI product and is not endorsed or supported by OpenAI.
 
-**Candidate installer:** v0.8.4 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
+**Current published installer:** v0.8.4 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. Experimental release; automated syntax and checksum checks passed, but full VM acceptance testing remains pending.
 
 ## Quick start
 
@@ -17,10 +17,10 @@ curl -fL \
   https://raw.githubusercontent.com/mgw24/discovery-ova/refs/heads/main/discovery-ova-bootstrap.sh \
   -o discovery-ova-bootstrap.sh
 chmod +x discovery-ova-bootstrap.sh
-GITHUB_REF=release/v0.8.0 ./discovery-ova-bootstrap.sh
+./discovery-ova-bootstrap.sh
 ```
 
-The bootstrap downloads the current installer from the selected branch, displays its SHA-256, checks it against SHA256SUMS when a matching entry is available, and prompts before running. A missing checksum is a warning, not a hard failure in this bootstrap version.
+The bootstrap downloads the current installer from main by default, displays its SHA-256, checks it against SHA256SUMS when a matching entry is available, and prompts before running. A missing checksum is a warning, not a hard failure in this bootstrap version.
 
 ## Current release
 
@@ -120,4 +120,8 @@ All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-pl
 - Support simple interface-named Netplan/networkd capture definitions with DHCP enabled; write a capture-only override, compare non-capture configuration, regenerate and reconfigure with networkctl.
 - Arm independent 180-second rollback, require interactive YES confirmation within 60 seconds, and verify capture addresses/routes and management path before cancelling rollback.
 - Reject unsupported topology and addressed capture interfaces when the SSH path cannot be verified. No automatic NetworkManager conversion. Retain console access; networkctl reload can affect network state, and rollback is not a guarantee against disconnection or reboot.
-- Add AI-assisted development disclaimer. Full syntax, integration, SSH and reboot testing remain pending.
+- Add AI-assisted development disclaimer. Automated Bash syntax and checksum validation passed; integration, SSH and reboot testing remain pending.
+
+## Release policy
+
+The default bootstrap tracks `main`. Retain immutable versioned installers and their SHA-256 entries for rollback. Publish future versions through pull requests only after the `Validate installer / validate` CI job succeeds. Do not treat passing syntax and checksum checks as runtime acceptance.
