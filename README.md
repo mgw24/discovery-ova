@@ -2,7 +2,7 @@
 
 A self-hosted network and infrastructure discovery, monitoring, diagnostics, packet capture and remote-access appliance built on Ubuntu Server Minimal.
 
-**Candidate installer:** v0.8.0 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
+**Candidate installer:** v0.8.1 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
 
 ## Quick start
 
@@ -21,13 +21,13 @@ The bootstrap downloads the current installer from the selected branch, displays
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.0 installer](discovery-ova-install-v0.8.0.sh)
+- [Versioned v0.8.1 installer](discovery-ova-install-v0.8.1.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-b71f79bc07aa7ef88018c494d00faa36da84f16faa1079104ed34786914ddad9
+fca3b3412623517a75cbefaec127c3a4b380d00c48e09c862a1c1bad25c3979e
 ```
 
 ## Recommended deployment
@@ -51,7 +51,7 @@ The management NIC carries normal IP traffic and the default route. The capture 
 - Local Keycloak and OAuth2 Proxy SSO
 - Network controls, backups, appliance status and template preparation
 
-Open `https://<management-IP>/` after installation. The operator username is `chili`; the installer prompts for its password.
+Open `https://<management-IP>/` after installation. The installer prompts for the application username (default `chili`) and password. Existing installations preserve their configured username. Passwords require at least four characters and at most 72 bytes, with no composition rules. Use a strong password in production.
 
 ## Appliance commands
 
@@ -88,3 +88,11 @@ These changes address observed v0.7.2 failures; a full post-fix VM acceptance te
 | Bare metal | Linux-supported wired Ethernet | None |
 
 All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-platform VM acceptance, including SSO and all endpoints, remains pending.
+
+## v0.8.1 changes
+
+- Configurable application username at initial installation; preserve existing usernames during repair.
+- Four-character minimum for operator passwords, no composition rules; hidden entry and confirmation retained.
+- NTP preflight and bounded APT update retries without disabling timestamp verification.
+- Remove duplicate hardware warnings.
+- Shell, Compose and application acceptance tests remain pending. Existing rekey does not rotate Keycloak credentials.
