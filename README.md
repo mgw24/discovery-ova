@@ -2,7 +2,7 @@
 
 A self-hosted network and infrastructure discovery, monitoring, diagnostics, packet capture and remote-access appliance built on Ubuntu Server Minimal.
 
-**Candidate installer:** v0.8.1 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
+**Candidate installer:** v0.8.2 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
 
 ## Quick start
 
@@ -21,13 +21,13 @@ The bootstrap downloads the current installer from the selected branch, displays
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.1 installer](discovery-ova-install-v0.8.1.sh)
+- [Versioned v0.8.2 installer](discovery-ova-install-v0.8.2.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-fca3b3412623517a75cbefaec127c3a4b380d00c48e09c862a1c1bad25c3979e
+37833aff85cc52186f71fbe5864280a268734297ee027f9a18dee4add29933b3
 ```
 
 ## Recommended deployment
@@ -96,3 +96,8 @@ All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-pl
 - NTP preflight and bounded APT update retries without disabling timestamp verification.
 - Remove duplicate hardware warnings.
 - Shell, Compose and application acceptance tests remain pending. Existing rekey does not rotate Keycloak credentials.
+
+## v0.8.2 changes
+
+- Repair truncated Bash conditional in password prompt. v0.8.1 is superseded.
+- Full installer syntax and VM acceptance still require verification.
