@@ -12,8 +12,8 @@ jobs:
         run: |
           bash -n discovery-ova-bootstrap.sh
           bash -n discovery-ova-install.sh
-          bash -n discovery-ova-install-v0.8.3.sh
+          bash -n discovery-ova-install-v0.8.4.sh
       - name: Verify candidate and checksum
         run: |
-          cmp discovery-ova-install.sh discovery-ova-install-v0.8.3.sh
-          grep -E '  discovery-ova-install(-v0\.8\.3)?\.sh$' SHA256SUMS | sha256sum -c -
+          cmp discovery-ova-install.sh discovery-ova-install-v0.8.4.sh
+          grep -E '  discovery-ova-install(-v0\.8\.4)?\.sh$' SHA256SUMS | sha256sum -c -
