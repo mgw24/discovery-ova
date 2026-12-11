@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.8.4 (2026-12-11)
+# Version: 0.8.5 (2026-12-11)
 # Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
@@ -11,7 +11,7 @@ IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.8.4"
+VERSION="0.8.5"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -942,7 +942,9 @@ EOF
 }
 
 configure_firewall() {
+  log "Configuring firewall without resetting existing policies."
   backup_path /etc/ufw/user.rules
+  backup_path /etc/ufw/user6.rules
   # Preserve existing firewall policy and configured SSH listener ports.
   local ssh_ports port firewall_active=0
   LC_ALL=C ufw status | grep -q '^Status: active' && firewall_active=1 || true
@@ -950,18 +952,16 @@ configure_firewall() {
   [[ -n "$ssh_ports" ]] || die "Could not determine SSH ports; firewall unchanged."
   while IFS= read -r port; do
     [[ "$port" =~ ^[0-9]+$ ]] || continue
-    ufw insert 1 allow in on "$MGMT_IF" to any port "$port" proto tcp comment 'Discovery-OVA SSH'
+    log "Allowing SSH port $port on $MGMT_IF."
+    if (( firewall_active )) && LC_ALL=C ufw status numbered | grep -E '^\[[[:space:]]*[0-9]+\]' >/dev/null; then
+      ufw insert 1 allow in on "$MGMT_IF" to any port "$port" proto tcp comment 'Discovery-OVA SSH'
+    else
+      ufw allow in on "$MGMT_IF" to any port "$port" proto tcp comment 'Discovery-OVA SSH'
+    fi
   done <<<"$ssh_ports"
   ufw allow in on "$MGMT_IF" to any port 443 proto tcp comment 'Discovery-OVA portal'
   for p in 8443 8444 8445 8446 8447; do
     ufw allow in on "$MGMT_IF" to any port "$p" proto tcp comment "Discovery-OVA app $p"
-  done
-  # The second NIC normally has no address. These rules become useful only if the operator
-  # explicitly switches it to the discovery-ova-wired DHCP management profile.
-  ufw allow in on "$CAPTURE_IF" to any port 22 proto tcp comment 'Discovery-OVA wired-fallback SSH'
-  ufw allow in on "$CAPTURE_IF" to any port 443 proto tcp comment 'Discovery-OVA wired-fallback portal'
-  for p in 8443 8444 8445 8446 8447; do
-    ufw allow in on "$CAPTURE_IF" to any port "$p" proto tcp comment "Discovery-OVA wired-fallback app $p"
   done
   ufw allow in on "$MGMT_IF" to any port 514 proto tcp comment 'Discovery-OVA syslog TCP'
   ufw allow in on "$MGMT_IF" to any port 514 proto udp comment 'Discovery-OVA syslog UDP'
@@ -969,11 +969,6 @@ configure_firewall() {
   # iperf3 only listens while the operator starts the one-shot test server.
   ufw allow in on "$MGMT_IF" to any port 5201 proto tcp comment 'Discovery-OVA temporary iperf3 TCP'
   ufw allow in on "$MGMT_IF" to any port 5201 proto udp comment 'Discovery-OVA temporary iperf3 UDP'
-  ufw allow in on "$CAPTURE_IF" to any port 514 proto tcp comment 'Discovery-OVA wired-fallback syslog TCP'
-  ufw allow in on "$CAPTURE_IF" to any port 514 proto udp comment 'Discovery-OVA wired-fallback syslog UDP'
-  ufw allow in on "$CAPTURE_IF" to any port 5353 proto udp comment 'Discovery-OVA wired-fallback mDNS'
-  ufw allow in on "$CAPTURE_IF" to any port 5201 proto tcp comment 'Discovery-OVA wired-fallback temporary iperf3 TCP'
-  ufw allow in on "$CAPTURE_IF" to any port 5201 proto udp comment 'Discovery-OVA wired-fallback temporary iperf3 UDP'
   if (( firewall_active )); then log "Existing UFW firewall preserved and application rules added."; else warn "UFW was inactive and remains inactive. Configure/enable firewall from the console before exposing the appliance."; fi
 }
 resolve_ntop_image() {
