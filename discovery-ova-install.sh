@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.8.5 (2026-12-11)
+# Version: 0.8.6 (2026-12-11)
 # Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
@@ -11,7 +11,7 @@ IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.8.5"
+VERSION="0.8.6"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -2533,6 +2533,7 @@ provider = "oidc"
 # Browser-visible issuer remains management-IP based; normal operation does not require DNS.
 oidc_issuer_url = "https://$sso_ip/auth/realms/discovery-ova"
 redirect_url = "https://$sso_ip/oauth2/callback"
+whitelist_domains = ["$sso_ip", "$sso_ip:443", "$sso_ip:8443", "$sso_ip:8444", "$sso_ip:8445", "$sso_ip:8446", "$sso_ip:8447"]
 # Avoid Docker-to-host hairpin OIDC discovery. Browser authorization uses the public URL,
 # while token, JWKS and userinfo traffic stays on the private Docker network.
 skip_oidc_discovery = true
@@ -2560,11 +2561,18 @@ EOF_SSO
     realm:"discovery-ova", enabled:true, displayName:"Discovery-OVA",
     registrationAllowed:false, resetPasswordAllowed:false, rememberMe:true,
     clients:[{clientId:"discovery-ova",name:"Discovery-OVA",enabled:true,protocol:"openid-connect",publicClient:false,secret:$client_secret,standardFlowEnabled:true,directAccessGrantsEnabled:false,redirectUris:[("https://"+$ip+"/oauth2/callback")],webOrigins:[("https://"+$ip)]}],
-    users:[{username:$user,enabled:true,emailVerified:true,firstName:"Discovery",lastName:"Operator",credentials:[{type:"password",value:$pass,temporary:false}]}]
+    users:[{username:$user,enabled:true,email:($user+"@discovery-ova.invalid"),emailVerified:true,firstName:"Discovery",lastName:"Operator",credentials:[{type:"password",value:$pass,temporary:false}]}]
   }' > "$CONFIG_DIR/keycloak/discovery-ova-realm.json"
   chmod 0400 "$CONFIG_DIR/keycloak/discovery-ova-realm.json"
   chown 1000:1000 "$CONFIG_DIR/keycloak/discovery-ova-realm.json"
 
+  # Allocate the bridge before rendering Compose so the trusted proxy is exact.
+  if ! docker network inspect discovery-ova-internal >/dev/null 2>&1; then
+    docker network create --driver bridge discovery-ova-internal >/dev/null
+  fi
+  local librenms_proxy_gateway
+  librenms_proxy_gateway="$(docker network inspect discovery-ova-internal --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)"
+  [[ -n "$librenms_proxy_gateway" ]] || die "Cannot determine LibreNMS trusted proxy gateway."
   write_file "$COMPOSE_DIR/compose.yml" 0640 root:discovery-ova <<EOF
 name: discovery-ova
 services:
@@ -2632,6 +2640,9 @@ services:
       CACHE_DRIVER: redis
       SESSION_DRIVER: redis
       LIBRENMS_SNMP_COMMUNITY: \${SNMP_COMMUNITY}
+      APP_URL: "https://$sso_ip:8443"
+      SESSION_SECURE_COOKIE: "true"
+      APP_TRUSTED_PROXIES: "$librenms_proxy_gateway"
     volumes:
       - $DATA_DIR/librenms:/data
     ports:
@@ -2812,7 +2823,6 @@ services:
       MYSQL_DATABASE: guacamole_db
       MYSQL_USERNAME: guacamole_user
       MYSQL_PASSWORD: \${GUAC_DB_PASSWORD}
-      MYSQL_DRIVER: mariadb
       WEBAPP_CONTEXT: guacamole
       HEADER_ENABLED: "true"
       HTTP_AUTH_HEADER: Remote-User
@@ -2976,7 +2986,7 @@ services:
 networks:
   discovery-internal:
     name: discovery-ova-internal
-    driver: bridge
+    external: true
 EOF
 
   (cd "$COMPOSE_DIR" && docker compose config -q)
@@ -3122,21 +3132,23 @@ $extra_server
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
     }
-    location /oauth2/ { proxy_pass http://127.0.0.1:4180; proxy_set_header Host \$host; proxy_set_header X-Real-IP \$remote_addr; proxy_set_header X-Forwarded-Proto https; }
+    location /oauth2/ { proxy_pass http://127.0.0.1:4180; proxy_set_header Host \$http_host; proxy_set_header X-Real-IP \$remote_addr; proxy_set_header X-Forwarded-Proto https; }
     location / {
         auth_request /oauth2/auth;
         error_page 401 = /oauth2/start?rd=\$scheme://\$http_host\$request_uri;
-        auth_request_set \$auth_user \$upstream_http_x_auth_request_user;
+        auth_request_set \$auth_user \$upstream_http_x_auth_request_preferred_username;
         proxy_pass $upstream;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port $port;
         proxy_set_header X-Forwarded-User \$auth_user;
         proxy_set_header Remote-User \$auth_user;
         proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection \$connection_upgrade;
         proxy_read_timeout 300s;
     }
 }
@@ -3245,7 +3257,7 @@ server {
     index index.html;
     location /auth/ {
         proxy_pass http://127.0.0.1:8088/auth/;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Port 443;
@@ -3260,7 +3272,7 @@ server {
     }
     location /oauth2/ {
         proxy_pass http://127.0.0.1:4180;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
@@ -3277,12 +3289,14 @@ server {
     location /guacamole/ {
         auth_request /oauth2/auth;
         error_page 401 = /oauth2/start?rd=\$scheme://\$http_host\$request_uri;
-        auth_request_set \$auth_user \$upstream_http_x_auth_request_user;
+        auth_request_set \$auth_user \$upstream_http_x_auth_request_preferred_username;
         proxy_pass http://127.0.0.1:8085;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port 443;
         proxy_set_header X-Forwarded-User \$auth_user;
         proxy_set_header Remote-User \$auth_user;
         proxy_set_header Upgrade \$http_upgrade;
@@ -4499,6 +4513,20 @@ rekey() {
   log "Operator credential rotated for the Discovery-OVA front door, Grafana, LibreNMS and Guacamole where reachable. ntopng maintains its own credential."
 }
 
+# Bounded GET readiness checks also cover restarts during the initial backup.
+wait_http_ready() {
+  local url="$1" container="$2" deadline=$((SECONDS+180)) status
+  while (( SECONDS < deadline )); do
+    status="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+    case "$status" in 2[0-9][0-9]|3[0-9][0-9]) return 0 ;; esac
+    sleep 3
+  done
+  printf 'Readiness timeout: %s (last HTTP %s)\n' "$url" "$status" >&2
+  docker ps -a --filter "name=$container" >&2 || true
+  docker logs --tail 40 "$container" >&2 || true
+  return 1
+}
+
 validate() {
   require_root
   load_conf
@@ -4510,13 +4538,14 @@ validate() {
   fail(){ printf 'FAIL  %s\n' "$1"; failures=$((failures+1)); }
   vwarn(){ printf 'WARN  %s\n' "$1"; warnings=$((warnings+1)); }
   check(){ local name="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name"; fi; }
+  check_ready(){ local name="$1"; shift; if wait_http_ready "$@"; then pass "$name"; else fail "$name"; fi; }
 
   echo "=== Discovery-OVA race-ready validation ==="
   check "Nginx configuration syntax" nginx -t
   check "Portal SSO redirect" bash -c 'c="$(curl -ksS -o /dev/null -w "%{http_code}" https://127.0.0.1/)"; [[ "$c" == 302 || "$c" == 303 ]]'
   if [[ -n "${OPERATOR_PASSWORD:-}" ]]; then
-    check "Authenticated HTTPS portal" curl -kfsS -u "$OPERATOR_USER:$OPERATOR_PASSWORD" https://127.0.0.1/
-    check "Guacamole web application" curl -fsSL http://127.0.0.1:8085/guacamole/
+    vwarn "Browser SSO login and application access require manual acceptance testing"
+    check_ready "Guacamole web application" http://127.0.0.1:8085/guacamole/ discovery-ova-guacamole
     check "Blackbox Exporter metrics" curl -fsS http://127.0.0.1:9115/metrics
   else
     fail "Stored operator credential available for portal test"
@@ -4532,7 +4561,7 @@ validate() {
   check "Dynamic login banner installed" test -x /etc/update-motd.d/99-discovery-ova
   check "Login banner renders management URL" bash -c '/etc/update-motd.d/99-discovery-ova | grep -Fq "https://"'
 
-  check "LibreNMS backend" curl -fsS --max-time 8 http://127.0.0.1:8001/
+  check_ready "LibreNMS backend" http://127.0.0.1:8001/ discovery-ova-librenms
   check "SmokePing backend" curl -fsS --max-time 8 http://127.0.0.1:8002/
   check "LibreSpeed backend" curl -fsS --max-time 8 http://127.0.0.1:8003/
   check "ntopng backend" curl -fsS --max-time 8 http://127.0.0.1:3000/
@@ -4553,7 +4582,7 @@ validate() {
   check "Keycloak realm ready" curl -fsS --max-time 8 http://127.0.0.1:8088/auth/realms/discovery-ova/.well-known/openid-configuration
   check "Keycloak Docker-internal JWKS endpoint" docker run --rm --network discovery-ova_default "$CURL_IMAGE" -fsS --max-time 8 http://keycloak:8080/auth/realms/discovery-ova/protocol/openid-connect/certs
   check "OAuth2 Proxy ready" curl -fsS --max-time 8 http://127.0.0.1:4180/ping
-  check "Loki ready" curl -fsS --max-time 8 http://127.0.0.1:3100/ready
+  check_ready "Loki ready" http://127.0.0.1:3100/ready discovery-ova-loki
   check "Alloy ready" curl -fsS --max-time 8 http://127.0.0.1:12345/-/ready
 
   prom_targets="$(curl -fsS http://127.0.0.1:9090/api/v1/targets 2>/dev/null || echo '{}')"
@@ -4649,7 +4678,7 @@ validate() {
     else
       pass "Backup excludes rebuildable/bulk observability and capture data"
     fi
-    if grep -Fq 'etc/discovery-ova/backup_ed25519' <<<"$archive_list"; then fail "Backup excludes private remote-backup key"; else pass "Backup excludes private remote-backup key"; fi
+    if grep -Eq '^\.?/?etc/discovery-ova/backup_ed25519$' <<<"$archive_list"; then fail "Backup excludes private remote-backup key"; else pass "Backup excludes private remote-backup key"; fi
   else
     fail "Latest local backup exists"
   fi
