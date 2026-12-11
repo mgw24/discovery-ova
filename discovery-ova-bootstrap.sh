@@ -70,6 +70,12 @@ else
   echo "WARNING: No matching SHA256SUMS entry found; continuing with displayed hash."
 fi
 
+if ! bash -n "$DOWNLOADED_SCRIPT"; then
+  echo "ERROR: Installer Bash syntax validation failed; refusing execution." >&2
+  exit 5
+fi
+echo "Bash syntax validation: OK"
+
 echo
 read -r -p "Run the downloaded Discovery-OVA installer now? [Y/n]: " answer
 answer="${answer:-Y}"
