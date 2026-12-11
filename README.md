@@ -2,11 +2,11 @@
 
 A self-hosted network and infrastructure discovery, monitoring, diagnostics, packet capture and remote-access appliance built on Ubuntu Server Minimal.
 
-**Candidate installer:** v0.8.2 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
+**Candidate installer:** v0.8.3 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
 
 ## Quick start
 
-Install Ubuntu Server Minimal and run the bootstrap from the VM console, not solely over SSH, because the installer converts networking to NetworkManager.
+Install Ubuntu Server Minimal and run from SSH in tmux or from the VM console. The existing management configuration is preserved. Configure the second NIC persistently without IP addresses or routes before installation.
 
 ```bash
 curl -fL \
@@ -21,13 +21,13 @@ The bootstrap downloads the current installer from the selected branch, displays
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.2 installer](discovery-ova-install-v0.8.2.sh)
+- [Versioned v0.8.3 installer](discovery-ova-install-v0.8.3.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-37833aff85cc52186f71fbe5864280a268734297ee027f9a18dee4add29933b3
+7649e8a254b083816f0e7051c5b4738a2e5a80cdd64204fc1201e13ea42d6b63
 ```
 
 ## Recommended deployment
@@ -75,7 +75,7 @@ These changes address observed v0.7.2 failures; a full post-fix VM acceptance te
 ## v0.8.0 portability changes
 
 - Detect virtualization with systemd-detect-virt; install optional VMware or QEMU guest agents where appropriate. Hyper-V uses native Linux drivers. Other platforms need no mandatory guest agent.
-- Select Ethernet interfaces by current IPv4 default route and operator-confirmed capture role; display MAC addresses. Management must use the current default-route interface and DHCP for initial installation. Wireless and software-only adapters are excluded.
+- Select Ethernet interfaces by current IPv4 default route and operator-confirmed capture role; display MAC addresses. Management must use the current default-route interface; existing DHCP or static settings are preserved. Wireless and software-only adapters are excluded.
 - Show virtualization in login banner, discovery and appliance status.
 - Use host-native template export and mirroring instructions. Interface names may change between hypervisors; restore management from console and rerun installation if needed. This is not a universal disk image or automatic cross-hypervisor clone migration.
 
@@ -101,3 +101,11 @@ All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-pl
 
 - Repair truncated Bash conditional in password prompt. v0.8.1 is superseded.
 - Full installer syntax and VM acceptance still require verification.
+
+## v0.8.3 changes
+
+- Preserve existing management network backend and configuration; do not apply Netplan or convert renderers.
+- Require a persistently addressless dedicated capture NIC; only enable promiscuous mode and bring it up. Wired fallback and network rollback actions are disabled because this candidate makes no management network changes.
+- Preserve UFW rules and add configured SSH listener allowances. An inactive firewall remains inactive: configure a firewall before exposing the appliance.
+- Remove mandatory NetworkManager dependency; update network status, metrics and validation.
+- SSH installation is a design goal, not a tested guarantee. Use tmux and retain console access. Full Bash syntax and VM acceptance remain pending.
