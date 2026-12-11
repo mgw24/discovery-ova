@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.8.2 (2026-12-11)
+# Version: 0.8.3 (2026-12-11)
 # Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
@@ -11,7 +11,7 @@ IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.8.2"
+VERSION="0.8.3"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -349,8 +349,7 @@ Usage:
   sudo bash $0 seal          Clean unique guest identity before template export
   sudo bash $0 discover      Read-only discovery report
 
-Important: perform the first install from the local or hypervisor console, not only over SSH,
-because Ubuntu Server networking is converted to NetworkManager.
+SSH installation preserves existing management networking. Use tmux and ensure the dedicated capture NIC is persistently addressless before installing.
 EOF
 }
 
@@ -572,7 +571,7 @@ apt_update_retry() {
   die "APT update failed after retries. Check UTC time, NTP, DNS and repository connectivity."
 }
 install_packages() {
-  stage 1 "Baseline, packages, optional guest integration, NetworkManager and Docker"
+  stage 1 "Baseline, packages, optional guest integration and Docker"
   mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_STAMP_DIR"
   log "Saving discovery snapshot."
   discover > "$BACKUP_STAMP_DIR/discovery-before.txt" 2>&1 || true
@@ -581,7 +580,7 @@ install_packages() {
   apt_update_retry
   apt-get install -y \
     ca-certificates curl gnupg jq openssl apache2-utils \
-    network-manager netplan.io nginx rsyslog avahi-daemon \
+    netplan.io nginx rsyslog avahi-daemon tmux \
     nmap tcpdump ethtool iproute2 iputils-ping dnsutils iperf3 lldpd \
     python3 python3-flask gunicorn sqlite3 \
     ufw openssh-server tar gzip xz-utils rsync \
@@ -687,265 +686,59 @@ EOF
 }
 
 configure_networkmanager() {
-  stage 2 "Safe management/capture networking"
-  log "Backing up existing netplan and NetworkManager configuration."
-  backup_glob '/etc/netplan/*.yaml'
-  backup_glob '/etc/netplan/*.yml'
-  backup_path /etc/NetworkManager/NetworkManager.conf
-
+  stage 2 "Preserve management networking; verify passive capture"
   install_network_validation_library
-  # shellcheck disable=SC1091
   source /usr/local/libexec/discovery-ova-network-common
-
-  local capture_ip capture_gw retry_ans
-  capture_ip="$(get_mgmt_ip "$CAPTURE_IF")"
-  capture_gw="$(get_gateway "$CAPTURE_IF")"
-  if [[ -n "$capture_ip" || -n "$capture_gw" ]]; then
-    warn "Capture interface $CAPTURE_IF currently participates in management networking."
-    warn "  IPv4: ${capture_ip:-none}"
-    warn "  Default gateway: ${capture_gw:-none}"
-    warn "This is acceptable during installation. Discovery-OVA will remove Layer-3 configuration from $CAPTURE_IF and convert it to an addressless promiscuous capture interface."
+  [[ "$MGMT_IF" != "$CAPTURE_IF" ]] || die "Management and capture interfaces must differ."
+  discovery_management_path_ok "$MGMT_IF" || die "Management path is unhealthy; no network changes applied."
+  # Do not flush addresses, routes, apply Netplan, or switch renderers.
+  if ip -o addr show dev "$CAPTURE_IF" scope global | grep -q . ||
+     ip -4 route show default dev "$CAPTURE_IF" | grep -q . ||
+     ip -6 route show default dev "$CAPTURE_IF" | grep -q .; then
+    die "Capture NIC has Layer-3 configuration. Configure it as addressless in the existing network backend before retrying. Management configuration was not changed."
   fi
-
-  while ! discovery_management_path_ok "$MGMT_IF"; do
-    warn "Management-path validation failed for $MGMT_IF."
-    discovery_network_diagnostics "$MGMT_IF" | tee -a "$LOG_FILE"
-    prompt_yes_no "Retry management validation after correcting the network issue?" Y retry_ans
-    [[ "$retry_ans" == y ]] || die "A validated management path is required before networking can be changed. No management configuration was intentionally removed."
-  done
-  log "Management path validated on $MGMT_IF before NetworkManager conversion."
-
-  # Reusable templates should use DHCP on the management NIC. This avoids baking a site-specific address into the appliance.
-  # Disable pre-existing Netplan YAML after backing it up so cloud-init/networkd definitions cannot merge with Discovery-OVA's profile.
-  local f
-  shopt -s nullglob
-  for f in /etc/netplan/*.yaml /etc/netplan/*.yml; do
-    [[ "$f" == /etc/netplan/90-discovery-ova.yaml ]] && continue
-    mv -f "$f" "$f.discovery-ova-disabled"
-  done
-  shopt -u nullglob
-
-  write_file /etc/netplan/90-discovery-ova.yaml 0600 root:root <<EOF
-network:
-  version: 2
-  renderer: NetworkManager
-  ethernets:
-    $MGMT_IF:
-      dhcp4: true
-      dhcp6: false
-    $CAPTURE_IF:
-      dhcp4: false
-      dhcp6: false
-      optional: true
-EOF
-  systemctl enable NetworkManager.service
-  if ! netplan generate || ! netplan apply; then
-    warn "NetworkManager conversion failed; restoring the pre-build Netplan files."
-    rm -f /etc/netplan/90-discovery-ova.yaml
-    rm -f /etc/netplan/*.discovery-ova-disabled 2>/dev/null || true
-    if [[ -d "$BACKUP_STAMP_DIR/etc/netplan" ]]; then cp -a "$BACKUP_STAMP_DIR/etc/netplan/." /etc/netplan/; fi
-    netplan generate || true; netplan apply || true
-    die "Network conversion failed and rollback was attempted. Continue from the local or hypervisor console."
-  fi
-  sleep 4
-
-  local attempt post_ok=0
-  for attempt in 1 2 3 4 5; do
-    if discovery_management_path_ok "$MGMT_IF"; then
-      post_ok=1
-      break
-    fi
-    warn "Management path has not validated after NetworkManager conversion (attempt $attempt/5)."
-    discovery_network_diagnostics "$MGMT_IF" | tee -a "$LOG_FILE"
-    sleep 3
-  done
-  if (( post_ok == 0 )); then
-    warn "Management validation failed after NetworkManager conversion; restoring the pre-build Netplan files."
-    rm -f /etc/netplan/90-discovery-ova.yaml
-    rm -f /etc/netplan/*.discovery-ova-disabled 2>/dev/null || true
-    if [[ -d "$BACKUP_STAMP_DIR/etc/netplan" ]]; then cp -a "$BACKUP_STAMP_DIR/etc/netplan/." /etc/netplan/; fi
-    netplan generate || true; netplan apply || true
-    die "Management path did not validate after conversion; rollback was attempted. Use the local or hypervisor console before retrying."
-  fi
-  log "Management path validated on $MGMT_IF after NetworkManager conversion."
-
-  nmcli con delete discovery-ova-capture >/dev/null 2>&1 || true
-  nmcli con delete discovery-ova-wired >/dev/null 2>&1 || true
-  nmcli con add type ethernet ifname "$CAPTURE_IF" con-name discovery-ova-capture ipv4.method disabled ipv6.method disabled connection.autoconnect yes
-  nmcli con modify discovery-ova-capture connection.autoconnect-priority 50
-  nmcli con add type ethernet ifname "$CAPTURE_IF" con-name discovery-ova-wired ipv4.method auto ipv6.method disabled connection.autoconnect no ipv4.route-metric 200
-  nmcli con up discovery-ova-capture
-  ip addr flush dev "$CAPTURE_IF" scope global || true
-  while ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; do
-    ip -4 route del default dev "$CAPTURE_IF" 2>/dev/null || break
-  done
-  ip link set dev "$CAPTURE_IF" up promisc on
-
-  local capture_ok=0
-  for attempt in 1 2 3; do
-    if discovery_capture_path_ok "$CAPTURE_IF"; then
-      capture_ok=1
-      break
-    fi
-    warn "Capture-interface safety state has not validated (attempt $attempt/3). Re-applying the addressless capture profile."
-    nmcli con down discovery-ova-wired >/dev/null 2>&1 || true
-    nmcli con up discovery-ova-capture >/dev/null 2>&1 || true
-    ip addr flush dev "$CAPTURE_IF" scope global || true
-    while ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; do
-      ip -4 route del default dev "$CAPTURE_IF" 2>/dev/null || break
-    done
-    ip link set dev "$CAPTURE_IF" up promisc on
-    sleep 2
-  done
-  if (( capture_ok == 0 )); then
-    warn "Capture interface $CAPTURE_IF could not be placed into the required addressless/promiscuous state."
-    ip -4 addr show dev "$CAPTURE_IF" | tee -a "$LOG_FILE" || true
-    ip -4 route show dev "$CAPTURE_IF" | tee -a "$LOG_FILE" || true
-    ip -details link show "$CAPTURE_IF" | tee -a "$LOG_FILE" || true
-    die "Capture interface safety validation failed. Management on $MGMT_IF remains intact; correct the capture NIC configuration and retry."
-  fi
-  log "Capture interface $CAPTURE_IF is addressless, has no default route, and is promiscuous."
-
   write_file /usr/local/sbin/discovery-ova-network 0750 root:discovery-ova <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 source /etc/discovery-ova/discovery-ova.conf
 source /usr/local/libexec/discovery-ova-network-common
-log(){ logger -t discovery-ova-network -- "$*"; echo "$*"; }
-mgmt_ok(){ discovery_management_path_ok "$MGMT_IF"; }
-wired_ok(){ discovery_management_path_ok "$CAPTURE_IF"; }
 case "${1:-status}" in
   capture)
-    mgmt_ok || { log "Refusing capture mode: management path on $MGMT_IF is not healthy"; exit 1; }
-    nmcli con down discovery-ova-wired >/dev/null 2>&1 || true
-    nmcli con up discovery-ova-capture >/dev/null
-    ip addr flush dev "$CAPTURE_IF" scope global || true
-    while ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; do
-      ip -4 route del default dev "$CAPTURE_IF" 2>/dev/null || break
-    done
+    [[ "$MGMT_IF" != "$CAPTURE_IF" ]] || exit 1
+    discovery_local_management_ok "$MGMT_IF" || { echo "Management path unhealthy; refusing changes."; exit 1; }
+    if ip -o addr show dev "$CAPTURE_IF" scope global | grep -q . ||
+       ip -4 route show default dev "$CAPTURE_IF" | grep -q . ||
+       ip -6 route show default dev "$CAPTURE_IF" | grep -q .; then
+      echo "Capture NIC has Layer-3 configuration; refusing changes."
+      exit 1
+    fi
     ip link set dev "$CAPTURE_IF" up promisc on
-    if ! discovery_capture_path_ok "$CAPTURE_IF"; then
-      log "capture mode failed safety validation on $CAPTURE_IF"
-      exit 1
-    fi
-    systemctl restart discovery-ova-network-rollback.timer
-    log "capture mode active on $CAPTURE_IF; two-minute rollback armed"
+    discovery_capture_path_ok "$CAPTURE_IF"
     ;;
-  confirm)
-    systemctl stop discovery-ova-network-rollback.timer >/dev/null 2>&1 || true
-    log "capture mode confirmed; rollback cancelled"
-    ;;
-  wired)
-    systemctl stop discovery-ova-network-rollback.timer >/dev/null 2>&1 || true
-    ip link set dev "$CAPTURE_IF" promisc off || true
-    nmcli con down discovery-ova-capture >/dev/null 2>&1 || true
-    nmcli con up discovery-ova-wired >/dev/null
-    sleep 3
-    if wired_ok; then
-      log "wired DHCP mode is usable on $CAPTURE_IF"
-    else
-      log "wired DHCP mode failed validation; restoring capture mode"
-      nmcli con down discovery-ova-wired >/dev/null 2>&1 || true
-      nmcli con up discovery-ova-capture >/dev/null
-      ip addr flush dev "$CAPTURE_IF" scope global || true
-      while ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; do
-        ip -4 route del default dev "$CAPTURE_IF" 2>/dev/null || break
-      done
-      ip link set dev "$CAPTURE_IF" up promisc on
-      exit 1
-    fi
-    ;;
-  rollback)
-    if wired_ok; then
-      log "rollback check: wired management on $CAPTURE_IF is usable; leaving wired mode active"
-      exit 0
-    fi
-    if mgmt_ok; then
-      nmcli con down discovery-ova-wired >/dev/null 2>&1 || true
-      nmcli con up discovery-ova-capture >/dev/null
-      ip addr flush dev "$CAPTURE_IF" scope global || true
-      while ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; do
-        ip -4 route del default dev "$CAPTURE_IF" 2>/dev/null || break
-      done
-      ip link set dev "$CAPTURE_IF" up promisc on
-      if ! discovery_capture_path_ok "$CAPTURE_IF"; then
-        log "rollback restored $MGMT_IF but capture safety validation failed on $CAPTURE_IF"
-        exit 1
-      fi
-      log "rollback restored management on $MGMT_IF plus passive capture on $CAPTURE_IF"
-      exit 0
-    fi
-    log "rollback could not prove either management path; leaving current state unchanged"
-    exit 1
-    ;;
+  confirm) discovery_capture_path_ok "$CAPTURE_IF" ;;
+  wired|rollback) echo "Disabled in preserve-management mode; use the host network backend from a console."; exit 1 ;;
   status)
+    echo "network_mode=preserve-management"
     echo "mgmt_if=$MGMT_IF"
     echo "capture_if=$CAPTURE_IF"
-    echo "mgmt_ipv4=$(ip -4 -o addr show dev "$MGMT_IF" scope global | awk 'NR==1{print $4}')"
-    echo "capture_ipv4=$(ip -4 -o addr show dev "$CAPTURE_IF" scope global | awk 'NR==1{print $4}')"
-    echo "capture_profile=$(nmcli -t -f GENERAL.CONNECTION dev show "$CAPTURE_IF" 2>/dev/null | cut -d: -f2-)"
+    echo "mgmt_ipv4=$(discovery_global_ipv4 "$MGMT_IF")"
+    echo "capture_ipv4=$(discovery_global_ipv4 "$CAPTURE_IF")"
     echo "promisc=$(ip -details link show "$CAPTURE_IF" | grep -qw PROMISC && echo 1 || echo 0)"
-    echo "rollback_pending=$(systemctl is-active --quiet discovery-ova-network-rollback.timer && echo 1 || echo 0)"
     ip -4 route
     ;;
-  *) echo "usage: $0 {capture|confirm|wired|rollback|status}" >&2; exit 2;;
+  *) exit 2 ;;
 esac
 EOF
-
   write_file /usr/local/sbin/discovery-ova-network-boot-guard 0750 root:root <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-source /etc/discovery-ova/discovery-ova.conf
-source /usr/local/libexec/discovery-ova-network-common
-log(){ logger -t discovery-ova-network -- "$*"; }
-if discovery_management_path_ok "$MGMT_IF"; then
-  /usr/local/sbin/discovery-ova-network capture
-  sleep 2
-  if ! discovery_capture_path_ok "$CAPTURE_IF"; then
-    log "boot guard: capture interface is not fully addressless/no-default/promiscuous"
-    exit 1
-  fi
-  /usr/local/sbin/discovery-ova-network confirm
-  log "boot guard: management is healthy on $MGMT_IF; $CAPTURE_IF is addressless capture"
-  exit 0
-fi
-log "boot guard: primary management path is unhealthy; testing capture NIC as wired DHCP"
-if /usr/local/sbin/discovery-ova-network wired; then
-  log "boot guard: wired fallback is usable on $CAPTURE_IF"
-  exit 0
-fi
-log "boot guard: no validated management path; manual console intervention required"
-exit 1
+exec /usr/local/sbin/discovery-ova-network capture
 EOF
-
-  write_file /etc/systemd/system/discovery-ova-network-rollback.service 0644 root:root <<'EOF'
-[Unit]
-Description=Discovery-OVA network safety rollback
-After=NetworkManager.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/discovery-ova-network rollback
-EOF
-
-  write_file /etc/systemd/system/discovery-ova-network-rollback.timer 0644 root:root <<'EOF'
-[Unit]
-Description=Two-minute Discovery-OVA network rollback timer
-
-[Timer]
-OnActiveSec=2min
-AccuracySec=1s
-Unit=discovery-ova-network-rollback.service
-
-[Install]
-WantedBy=timers.target
-EOF
-
   write_file /etc/systemd/system/discovery-ova-network-boot-guard.service 0644 root:root <<'EOF'
 [Unit]
-Description=Discovery-OVA boot network guard
+Description=Discovery-OVA passive capture boot guard
 Wants=network-online.target
-After=NetworkManager.service network-online.target
+After=network-online.target
 Before=discovery-ova-boot-email.service discovery-ova-tls-refresh.service
 
 [Service]
@@ -956,13 +749,10 @@ TimeoutStartSec=45
 [Install]
 WantedBy=multi-user.target
 EOF
-
+  systemctl disable --now discovery-ova-network-rollback.timer 2>/dev/null || true
   systemctl daemon-reload
   systemctl enable discovery-ova-network-boot-guard.service
   /usr/local/sbin/discovery-ova-network capture
-  sleep 1
-  /usr/local/sbin/discovery-ova-network confirm
-  log "Network verification:"
   /usr/local/sbin/discovery-ova-network status | tee -a "$LOG_FILE"
 }
 
@@ -1043,10 +833,15 @@ EOF
 
 configure_firewall() {
   backup_path /etc/ufw/user.rules
-  ufw --force reset >/dev/null
-  ufw default deny incoming
-  ufw default allow outgoing
-  ufw allow in on "$MGMT_IF" to any port 22 proto tcp comment 'Discovery-OVA SSH'
+  # Preserve existing firewall policy and configured SSH listener ports.
+  local ssh_ports port firewall_active=0
+  LC_ALL=C ufw status | grep -q '^Status: active' && firewall_active=1 || true
+  ssh_ports="$( { /usr/sbin/sshd -T 2>/dev/null | awk '$1=="port"{print $2}'; ss -H -ltnp | awk '/sshd/ {n=split($4,a,":"); print a[n]}'; } | sort -un)"
+  [[ -n "$ssh_ports" ]] || die "Could not determine SSH ports; firewall unchanged."
+  while IFS= read -r port; do
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
+    ufw insert 1 allow in on "$MGMT_IF" to any port "$port" proto tcp comment 'Discovery-OVA SSH'
+  done <<<"$ssh_ports"
   ufw allow in on "$MGMT_IF" to any port 443 proto tcp comment 'Discovery-OVA portal'
   for p in 8443 8444 8445 8446 8447; do
     ufw allow in on "$MGMT_IF" to any port "$p" proto tcp comment "Discovery-OVA app $p"
@@ -1069,7 +864,7 @@ configure_firewall() {
   ufw allow in on "$CAPTURE_IF" to any port 5353 proto udp comment 'Discovery-OVA wired-fallback mDNS'
   ufw allow in on "$CAPTURE_IF" to any port 5201 proto tcp comment 'Discovery-OVA wired-fallback temporary iperf3 TCP'
   ufw allow in on "$CAPTURE_IF" to any port 5201 proto udp comment 'Discovery-OVA wired-fallback temporary iperf3 UDP'
-  ufw --force enable
+  if (( firewall_active )); then log "Existing UFW firewall preserved and application rules added."; else warn "UFW was inactive and remains inactive. Configure/enable firewall from the console before exposing the appliance."; fi
 }
 resolve_ntop_image() {
   local digest
@@ -3778,7 +3573,7 @@ def network():
         cls='ok' if cp.returncode==0 else 'bad'
         msg=f'<div class="box {cls}"><pre>{html.escape(cp.stdout+cp.stderr)}</pre></div>'
     status=run(['/usr/local/sbin/discovery-ova-network','status'],timeout=10)
-    body=f'''{msg}<div class="box"><div class="row"><form method="post"><button name="action" value="capture">Enter capture</button></form><form method="post"><button name="action" value="confirm">Confirm capture</button></form><form method="post"><button name="action" value="wired">Test wired DHCP</button></form><form method="post"><button name="action" value="rollback">Rollback</button></form></div></div><div class="box"><pre>{html.escape(status.stdout+status.stderr)}</pre></div>'''
+    body=f'''{msg}<div class="box"><div class="row"><form method="post"><button name="action" value="capture">Enter capture</button></form><form method="post"><button name="action" value="confirm">Confirm capture</button></form><span>Management networking preserved; wired fallback disabled.</span></div></div><div class="box"><pre>{html.escape(status.stdout+status.stderr)}</pre></div>'''
     return page('Network Control',body)
 
 
@@ -4131,9 +3926,9 @@ else
   mgmt_gw="$(discovery_default_gateway "$active_mgmt_if")"
   discovery_local_management_ok "$active_mgmt_if" && mgmt_up=1 || true
 fi
-cap_profile="$(nmcli -t -f GENERAL.CONNECTION dev show "$CAPTURE_IF" 2>/dev/null | cut -d: -f2- || true)"
+cap_profile=preserve-management
 cap_mode=0; wired_mode=0
-[[ "$cap_profile" == "discovery-ova-capture" ]] && cap_mode=1
+discovery_capture_path_ok "$CAPTURE_IF" && cap_mode=1 || true
 [[ "$cap_profile" == "discovery-ova-wired" ]] && wired_mode=1
 promisc=0; ip -details link show "$CAPTURE_IF" 2>/dev/null | grep -qw PROMISC && promisc=1
 carrier="$(cat "/sys/class/net/$CAPTURE_IF/carrier" 2>/dev/null || echo 0)"
@@ -4250,8 +4045,7 @@ def route(dev): return out(['ip','-4','route','show','default','dev',dev])
 ip=addr(mg); gw=route(mg); active_mg=mg
 if not ip or not gw:
     ip=addr(cap); gw=route(cap); active_mg=cap
-profile=out(['nmcli','-t','-f','GENERAL.CONNECTION','dev','show',cap]).split(':',1)
-profile=profile[1] if len(profile)>1 else ''
+profile='preserve-management'
 body=f'''Hostname: {socket.gethostname()}\nTimestamp: {datetime.now(timezone.utc).isoformat()}\nManagement interface: {active_mg}\nIPv4: {ip}\nDefault route: {gw}\nEthernet/capture profile: {profile}\n'''
 msg=EmailMessage(); msg['Subject']=f'Discovery-OVA boot address: {socket.gethostname()} {ip}'; msg['From']=cfg.get('from',cfg['username']); msg['To']=cfg['to']; msg.set_content(body)
 ctx=ssl.create_default_context(); port=int(cfg['port'])
@@ -4627,7 +4421,7 @@ validate() {
   for c in discovery-ova-db discovery-ova-redis discovery-ova-librenms discovery-ova-librenms-dispatcher discovery-ova-smokeping discovery-ova-librespeed discovery-ova-ntopng discovery-ova-guacamole-db discovery-ova-guacd discovery-ova-guacamole discovery-ova-keycloak-db discovery-ova-keycloak discovery-ova-oauth2-proxy discovery-ova-blackbox-exporter discovery-ova-prometheus discovery-ova-node-exporter discovery-ova-cadvisor discovery-ova-loki discovery-ova-alloy discovery-ova-grafana; do
     if [[ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null || true)" == true ]]; then pass "Container running: $c"; else fail "Container running: $c"; fi
   done
-  for c in NetworkManager docker nginx rsyslog lldpd discovery-ova-web; do
+  for c in docker nginx rsyslog lldpd discovery-ova-web; do
     check "systemd service active: $c" systemctl is-active --quiet "$c.service"
   done
   check "Dynamic login banner installed" test -x /etc/update-motd.d/99-discovery-ova
@@ -4722,7 +4516,7 @@ validate() {
   if ! ip -4 -o addr show dev "$CAPTURE_IF" scope global | grep -q .; then pass "Capture interface has no global IPv4"; else fail "Capture interface has no global IPv4"; fi
   if ! ip -4 route show default dev "$CAPTURE_IF" 2>/dev/null | grep -q '^default '; then pass "Capture interface has no default route"; else fail "Capture interface has no default route"; fi
   if ip -details link show "$CAPTURE_IF" | grep -qw PROMISC; then pass "Capture interface promiscuous mode"; else fail "Capture interface promiscuous mode"; fi
-  if nmcli -t -f GENERAL.CONNECTION dev show "$CAPTURE_IF" | grep -Fqx 'GENERAL.CONNECTION:discovery-ova-capture'; then pass "Capture NetworkManager profile active"; else fail "Capture NetworkManager profile active"; fi
+  check "Passive capture safety" discovery_capture_path_ok "$CAPTURE_IF"
   if ! systemctl is-active --quiet discovery-ova-network-rollback.timer; then pass "No capture rollback pending"; else fail "No capture rollback pending"; fi
 
   check "Boot network guard enabled" systemctl is-enabled --quiet discovery-ova-network-boot-guard.service
@@ -4742,7 +4536,7 @@ validate() {
     grep -Fq 'usr/local/sbin/discovery-ova-iperf3-server' <<<"$archive_list" && pass "Backup contains iperf3 server helper" || fail "Backup contains iperf3 server helper"
     grep -Fq 'etc/systemd/system/discovery-ova-network-boot-guard.service' <<<"$archive_list" && pass "Backup contains Discovery-OVA systemd units" || fail "Backup contains Discovery-OVA systemd units"
     grep -Fq 'usr/local/libexec/discovery-ova-network-common' <<<"$archive_list" && pass "Backup contains shared network validation library" || fail "Backup contains shared network validation library"
-    grep -Fq 'etc/NetworkManager/system-connections/discovery-ova-capture.nmconnection' <<<"$archive_list" && pass "Backup contains capture NetworkManager profile" || fail "Backup contains capture NetworkManager profile"
+    grep -Fq 'usr/local/sbin/discovery-ova-network' <<<"$archive_list" && pass "Backup contains network controller" || fail "Backup contains network controller"
     grep -Fq 'opt/discovery-ova/data/scanner/' <<<"$archive_list" && pass "Backup contains scanner state" || fail "Backup contains scanner state"
     grep -Fq 'opt/discovery-ova/data/guacamole-db/' <<<"$archive_list" && pass "Backup contains Guacamole database state" || fail "Backup contains Guacamole database state"
     if grep -Eq 'opt/discovery-ova/data/(prometheus|loki|ntopng|captures|smokeping/data)(/|$)' <<<"$archive_list"; then
