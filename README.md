@@ -6,7 +6,7 @@ A self-hosted network and infrastructure discovery, monitoring, diagnostics, pac
 
 Discovery-OVA is experimental software developed with significant assistance from AI, including OpenAI's ChatGPT. AI assists with architecture, code, troubleshooting, configuration and documentation. The software may contain errors, vulnerabilities or unintended behavior and has not undergone independent security auditing. Review the source, test in an isolated non-production environment, keep backups and console access, and use appropriate credentials and network security controls. Provided as-is, without guarantees of functionality, reliability, security or suitability. This is not an official OpenAI product and is not endorsed or supported by OpenAI.
 
-**Current published installer:** v0.8.4 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. Experimental release; automated syntax and checksum checks passed, but full VM acceptance testing remains pending.
+**Current published installer:** v0.8.5 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. Experimental release; full VM acceptance testing remains pending.
 
 ## Quick start
 
@@ -25,13 +25,13 @@ The bootstrap downloads the current installer from main by default, displays its
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.4 installer](discovery-ova-install-v0.8.4.sh)
+- [Versioned v0.8.5 installer](discovery-ova-install-v0.8.5.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-d1db10b54de910c8d55e81680fcfc5301378576400d2432633adf0b408581e58
+8b6d1301fd6f4eb8851d341cf20ac9009b3a72be7f3067fd82994d58a772f494
 ```
 
 ## Recommended deployment
@@ -125,3 +125,10 @@ All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-pl
 ## Release policy
 
 The default bootstrap tracks `main`. Retain immutable versioned installers and their SHA-256 entries for rollback. Publish future versions through pull requests only after the `Validate installer / validate` CI job succeeds. Do not treat passing syntax and checksum checks as runtime acceptance.
+
+## v0.8.5 changes
+
+- Fix UFW invalid rule insertion position on fresh or inactive firewalls; append SSH allowances when no active numbered rules exist.
+- Retain priority insertion on active nonempty firewalls and existing policies. Back up IPv4 and IPv6 user rules.
+- Stop adding obsolete wired-fallback allowances on the capture NIC. Existing rules on upgraded hosts are not removed automatically.
+- Preserve v0.8.4 capture configuration and SSH rollback logic. UFW activation remains unchanged; an inactive firewall remains inactive.
