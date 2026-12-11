@@ -2,11 +2,15 @@
 
 A self-hosted network and infrastructure discovery, monitoring, diagnostics, packet capture and remote-access appliance built on Ubuntu Server Minimal.
 
-**Candidate installer:** v0.8.3 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
+## AI-assisted development disclaimer
+
+Discovery-OVA is experimental software developed with significant assistance from AI, including OpenAI's ChatGPT. AI assists with architecture, code, troubleshooting, configuration and documentation. The software may contain errors, vulnerabilities or unintended behavior and has not undergone independent security auditing. Review the source, test in an isolated non-production environment, keep backups and console access, and use appropriate credentials and network security controls. Provided as-is, without guarantees of functionality, reliability, security or suitability. This is not an official OpenAI product and is not endorsed or supported by OpenAI.
+
+**Candidate installer:** v0.8.4 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. This is an untested portability candidate; main remains v0.7.3 until merged.
 
 ## Quick start
 
-Install Ubuntu Server Minimal and run from SSH in tmux or from the VM console. The existing management configuration is preserved. Configure the second NIC persistently without IP addresses or routes before installation.
+Install Ubuntu Server Minimal and run from SSH in tmux or from the VM console. The existing management configuration is preserved. For simple Netplan/networkd Ethernet configurations, v0.8.4 can disable capture DHCP automatically after verifying the SSH path. Other configurations require manual capture preparation. Preserve SSH_CONNECTION when using sudo; use a direct SSH session or a fresh tmux session launched from the intended management connection.
 
 ```bash
 curl -fL \
@@ -21,13 +25,13 @@ The bootstrap downloads the current installer from the selected branch, displays
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.3 installer](discovery-ova-install-v0.8.3.sh)
+- [Versioned v0.8.4 installer](discovery-ova-install-v0.8.4.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-7649e8a254b083816f0e7051c5b4738a2e5a80cdd64204fc1201e13ea42d6b63
+d1db10b54de910c8d55e81680fcfc5301378576400d2432633adf0b408581e58
 ```
 
 ## Recommended deployment
@@ -109,3 +113,11 @@ All platforms require host-side SPAN/TAP/mirroring for passive capture. Cross-pl
 - Preserve UFW rules and add configured SSH listener allowances. An inactive firewall remains inactive: configure a firewall before exposing the appliance.
 - Remove mandatory NetworkManager dependency; update network status, metrics and validation.
 - SSH installation is a design goal, not a tested guarantee. Use tmux and retain console access. Full Bash syntax and VM acceptance remain pending.
+
+## v0.8.4 changes
+
+- Detect SSH destination and return path before attempting capture changes.
+- Support simple interface-named Netplan/networkd capture definitions with DHCP enabled; write a capture-only override, compare non-capture configuration, regenerate and reconfigure with networkctl.
+- Arm independent 180-second rollback, require interactive YES confirmation within 60 seconds, and verify capture addresses/routes and management path before cancelling rollback.
+- Reject unsupported topology and addressed capture interfaces when the SSH path cannot be verified. No automatic NetworkManager conversion. Retain console access; networkctl reload can affect network state, and rollback is not a guarantee against disconnection or reboot.
+- Add AI-assisted development disclaimer. Full syntax, integration, SSH and reboot testing remain pending.
