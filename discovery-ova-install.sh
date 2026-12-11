@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.8.1 (2026-12-11)
+# Version: 0.8.2 (2026-12-11)
 # Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
@@ -11,7 +11,7 @@ IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.8.1"
+VERSION="0.8.2"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -105,7 +105,7 @@ prompt_secret() {
     IFS= read -r -s -p "$prompt: " a; echo
     [[ ${#a} -ge $minlen ]] || { echo "Must be at least $minlen characters. Please try again."; continue; }
     [[ "$(printf '%s' "$a" | wc -c)" -le 72 ]] || { echo "Password must not exceed 72 bytes (bcrypt compatibility). Please try again."; continue; }
-    [[ "$a" != *
+    [[ "$a" != *$'\r'* ]] || { echo "Carriage returns are not supported. Please try again."; continue; }
     IFS= read -r -s -p "Confirm: " b; echo
     [[ "$a" == "$b" ]] || { echo "Values did not match. Please try again."; continue; }
     printf -v "$varname" '%s' "$a"
