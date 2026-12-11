@@ -6,7 +6,7 @@ A self-hosted network and infrastructure discovery, monitoring, diagnostics, pac
 
 Discovery-OVA is experimental software developed with significant assistance from AI, including OpenAI's ChatGPT. AI assists with architecture, code, troubleshooting, configuration and documentation. The software may contain errors, vulnerabilities or unintended behavior and has not undergone independent security auditing. Review the source, test in an isolated non-production environment, keep backups and console access, and use appropriate credentials and network security controls. Provided as-is, without guarantees of functionality, reliability, security or suitability. This is not an official OpenAI product and is not endorsed or supported by OpenAI.
 
-**Current published installer:** v0.8.5 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. Experimental release; full VM acceptance testing remains pending.
+**Current published installer:** v0.8.6 (2026-12-11). Ubuntu Server 24.04 or 26.04 LTS amd64, targeting Linux-compatible hypervisors and bare metal. Experimental release; full VM acceptance testing remains pending.
 
 ## Quick start
 
@@ -25,13 +25,13 @@ The bootstrap downloads the current installer from main by default, displays its
 ## Current release
 
 - [Current installer](discovery-ova-install.sh)
-- [Versioned v0.8.5 installer](discovery-ova-install-v0.8.5.sh)
+- [Versioned v0.8.6 installer](discovery-ova-install-v0.8.6.sh)
 - [SHA256SUMS](SHA256SUMS)
 
 Both installer files have the same SHA-256:
 
 ```text
-8b6d1301fd6f4eb8851d341cf20ac9009b3a72be7f3067fd82994d58a772f494
+77f0149696f48742dfde367ca06746439ad8e229f0446e7241d11723b6df2a42
 ```
 
 ## Recommended deployment
@@ -132,3 +132,11 @@ The default bootstrap tracks `main`. Retain immutable versioned installers and t
 - Retain priority insertion on active nonempty firewalls and existing policies. Back up IPv4 and IPv6 user rules.
 - Stop adding obsolete wired-fallback allowances on the capture NIC. Existing rules on upgraded hosts are not removed automatically.
 - Preserve v0.8.4 capture configuration and SSH rollback logic. UFW activation remains unchanged; an inactive firewall remains inactive.
+
+## v0.8.6 changes
+
+- Explicit management-IP SSO redirect allowlist for ports 443 and 8443–8447, preserve forwarded host/port, and forward preferred username instead of OIDC subject UUID.
+- Remove Guacamole explicit MariaDB JDBC driver override; allow autodetection. Configure LibreNMS external URL, secure cookies and trusted Docker bridge gateway. The dedicated LibreNMS bridge is now externally managed by the installer.
+- Give fresh realm operator an email identity; Keycloak Account Console still requires browser testing.
+- Add bounded 180-second GET readiness retries and container diagnostics for Guacamole, LibreNMS and Loki. Correct exact private-key archive member detection. Replace misleading Basic Auth portal validation with explicit manual SSO acceptance warning.
+- Clean installation recommended for this release. In-place repair action deferred; no existing VM migration guarantee. SSH networking, firewall behavior and AI disclaimer retained. Browser and live VM validation remain pending.
