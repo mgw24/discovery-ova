@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Discovery-OVA builder for Ubuntu Server Minimal
-# Version: 0.7.3 (2026-09-18)
-# Target: Ubuntu Server 26.04 LTS amd64 on VMware vSphere/ESXi
+# Version: 0.8.0 (2026-12-11)
+# Target: Ubuntu Server 24.04/26.04 LTS amd64 on Linux-compatible hypervisors or bare metal
 #
 # One script, staged internally.  It can install, validate, reconfigure credentials,
-# and seal the guest before OVA export.
+# and prepare the guest for platform-native template export.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 027
 
 SELF="$(readlink -f "$0")"
-VERSION="0.7.3"
+VERSION="0.8.0"
 DISCOVERY_OVA_ROOT="/opt/discovery-ova"
 ETC_ROOT="/etc/discovery-ova"
 STATE_ROOT="/var/lib/discovery-ova"
@@ -158,7 +158,33 @@ prompt_value() {
 
 valid_nonempty() { [[ -n "$1" ]]; }
 valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]]; }
-valid_interface() { [[ -n "$1" && -e "/sys/class/net/$1" ]]; }
+valid_interface() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$ && "$1" != lo ]] || return 1
+  [[ -e "/sys/class/net/$1/device" && "$(cat "/sys/class/net/$1/type" 2>/dev/null)" == 1 && ! -d "/sys/class/net/$1/wireless" && ! -e "/sys/class/net/$1/phy80211" ]] 
+}
+detect_platform() {
+  local platform
+  platform="$(systemd-detect-virt --vm 2>/dev/null || true)"
+  [[ -n "$platform" ]] || platform=unknown
+  printf '%s\n' "$platform"
+}
+install_guest_integration() {
+  local platform package service
+  platform="$(detect_platform)"
+  case "$platform" in
+    vmware) package=open-vm-tools; service=open-vm-tools.service ;;
+    kvm|qemu) package=qemu-guest-agent; service=qemu-guest-agent.service ;;
+    microsoft) log "Hyper-V: using native Linux integration drivers; no VMware guest tools required."; return 0 ;;
+    *) log "Platform $platform: no additional guest agent required by Discovery-OVA."; return 0 ;;
+  esac
+  if apt-get install -y "$package"; then
+    if ! systemctl enable --now "$service" 2>/dev/null; then
+      warn "Optional $package installed; service activation requires host support or a guest-agent channel."
+    fi
+  else
+    warn "Optional guest agent $package could not be installed; continuing."
+  fi
+}
 valid_timezone() { timedatectl list-timezones | grep -Fxq "$1"; }
 valid_no_space() { [[ -n "$1" && "$1" != *[[:space:]]* ]]; }
 valid_simple_host() { [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]]; }
@@ -295,7 +321,7 @@ list_candidate_nics() {
   for p in /sys/class/net/*; do
     local n="${p##*/}"
     [[ "$n" == "lo" || "$n" == "$mgmt" ]] && continue
-    [[ -e "$p/device" ]] || continue
+    valid_interface "$n" || continue
     printf '%s\n' "$n"
   done
 }
@@ -308,7 +334,7 @@ load_conf() {
 
 usage() {
   cat <<EOF
-Discovery-OVA OVA builder $VERSION
+Discovery-OVA portable appliance builder $VERSION
 
 Usage:
   sudo bash $0 install       Build or repair the appliance
@@ -317,10 +343,10 @@ Usage:
   sudo bash $0 smtp          Configure or disable boot-address email
   sudo bash $0 backup-remote Configure Farva/SSH remote backup settings
   sudo bash $0 remote        Configure vSphere, Redfish and Pure remote monitoring
-  sudo bash $0 seal          Clean unique guest identity before OVA export
+  sudo bash $0 seal          Clean unique guest identity before template export
   sudo bash $0 discover      Read-only discovery report
 
-Important: perform the first install from the VMware console, not only over SSH,
+Important: perform the first install from the local or hypervisor console, not only over SSH,
 because Ubuntu Server networking is converted to NetworkManager.
 EOF
 }
@@ -334,20 +360,22 @@ preflight_os() {
     26.04|24.04) ;;
     *) die "Supported base releases are Ubuntu 26.04 LTS and 24.04 LTS; found ${VERSION_ID:-unknown}." ;;
   esac
-  [[ "$(dpkg --print-architecture)" == "amd64" ]] || die "This OVA build currently targets amd64."
+  [[ "$(dpkg --print-architecture)" == "amd64" ]] || die "This appliance currently targets amd64."
   local cpus mem_gb root_gb
   cpus="$(nproc)"
   mem_gb="$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))"
   root_gb="$(df -BG --output=size / | tail -1 | tr -dc '0-9')"
-  (( cpus >= 8 )) || warn "Only $cpus vCPU detected. Discovery-OVA v0.6 recommends 12 vCPU (8 minimum for a small lab)."
-  (( mem_gb >= 16 )) || warn "Only ${mem_gb} GiB RAM detected. Discovery-OVA v0.6 recommends 24 GiB."
-  (( root_gb >= 180 )) || warn "Root filesystem is only ${root_gb} GiB. The all-in-one build recommends a 300 GB thin VMDK/root filesystem."
+  (( cpus >= 8 )) || warn "Only $cpus vCPU detected. Discovery-OVA recommends 12 vCPU (8 minimum for a small lab)."
+  (( mem_gb >= 16 )) || warn "Only ${mem_gb} GiB RAM detected. Discovery-OVA recommends 24 GiB."
+  (( root_gb >= 180 )) || warn "Root filesystem is only ${root_gb} GiB. The all-in-one build recommends a 300 GB virtual disk/root filesystem (thin provisioned where available)."
 }
 
 discover() {
   echo "=== OS ==="
   cat /etc/os-release 2>/dev/null || true
   uname -a
+  echo "=== Virtualization ==="
+  detect_platform
   echo "=== Storage ==="
   lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS,MODEL
   df -hT
@@ -387,10 +415,20 @@ collect_settings() {
     existing=1
   fi
 
-  detected_mgmt="${MGMT_IF:-$(get_mgmt_if)}"
-  [[ -n "$detected_mgmt" ]] || die "No IPv4 default route found. Attach the management NIC and obtain an address first."
-  detected_capture="${CAPTURE_IF:-$(list_candidate_nics "$detected_mgmt" | head -n1 || true)}"
-  [[ -n "$detected_capture" ]] || die "A second vNIC is required for passive capture. Add a second VMXNET3 NIC, then rerun."
+  detected_mgmt="$(get_mgmt_if)"
+  valid_interface "$detected_mgmt" || die "No supported Ethernet interface with an IPv4 default route found. Attach the management NIC and obtain an address first."
+  detected_capture="${CAPTURE_IF:-}"
+  if ! valid_interface "$detected_capture" || [[ "$detected_capture" == "$detected_mgmt" ]]; then
+    detected_capture="$(list_candidate_nics "$detected_mgmt" | head -n1 || true)"
+  fi
+  [[ -n "$detected_capture" ]] || die "A second Linux-supported Ethernet NIC is required for passive capture. Attach it and rerun."
+  echo "Detected platform: $(detect_platform)"
+  echo "Ethernet interfaces (confirm management and mirror destination by MAC/address):"
+  local nic
+  for nic in /sys/class/net/*; do
+    valid_interface "${nic##*/}" || continue
+    printf '  %s  MAC=%s  IPv4=%s\n' "${nic##*/}" "$(cat "$nic/address")" "$(get_mgmt_ip "${nic##*/}")"
+  done
 
   host_default="${HOSTNAME_SHORT:-$(hostname -s 2>/dev/null || echo discovery-ova)}"
   [[ "$host_default" == "localhost" || -z "$host_default" ]] && host_default="discovery-ova"
@@ -400,9 +438,13 @@ collect_settings() {
   echo "Detected capture candidate:    $detected_capture"
   echo
   prompt_value "Appliance hostname" "$host_default" HOSTNAME_SHORT valid_hostname "Hostname must start with a letter/digit and contain only letters, digits or hyphens (max 63 characters)."
-  prompt_value "Management interface" "$detected_mgmt" MGMT_IF valid_interface "That network interface does not exist."
   while true; do
-    prompt_value "Capture interface" "$detected_capture" CAPTURE_IF valid_interface "That network interface does not exist."
+    prompt_value "Management interface" "$detected_mgmt" MGMT_IF valid_interface "Select a supported Ethernet interface."
+    [[ "$MGMT_IF" == "$(get_mgmt_if)" ]] && break
+    echo "Management must match the current IPv4 default route. Correct routing before retrying."
+  done
+  while true; do
+    prompt_value "Capture interface" "$detected_capture" CAPTURE_IF valid_interface "Select a supported Ethernet interface."
     [[ "$MGMT_IF" != "$CAPTURE_IF" ]] && break
     echo "Management and capture interfaces must be different. Please choose another capture interface."
   done
@@ -495,7 +537,7 @@ ensure_dirs_user() {
   install -d -m 0755 -o root -g root "$STATE_ROOT/textfile_collector"
 }
 install_packages() {
-  stage 1 "Baseline, packages, VMware tools, NetworkManager and Docker"
+  stage 1 "Baseline, packages, optional guest integration, NetworkManager and Docker"
   preflight_os
   mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_STAMP_DIR"
   log "Saving discovery snapshot."
@@ -507,10 +549,10 @@ install_packages() {
     network-manager netplan.io nginx rsyslog avahi-daemon \
     nmap tcpdump ethtool iproute2 iputils-ping dnsutils iperf3 lldpd \
     python3 python3-flask gunicorn sqlite3 \
-    open-vm-tools ufw openssh-server tar gzip xz-utils rsync \
+    ufw openssh-server tar gzip xz-utils rsync \
     util-linux systemd-timesyncd
 
-  systemctl enable --now open-vm-tools.service 2>/dev/null || true
+  install_guest_integration
   systemctl enable --now ssh.service 2>/dev/null || true
 
   if ! command_exists docker; then
@@ -553,6 +595,8 @@ CONF=/etc/discovery-ova/discovery-ova.conf
 [[ -r "$CONF" ]] && source "$CONF"
 mgmt_if="${MGMT_IF:-}"
 operator="${OPERATOR_USER:-chili}"
+platform="$(systemd-detect-virt --vm 2>/dev/null || true)"
+platform="${platform:-unknown}"
 ip=""
 if [[ -n "$mgmt_if" ]]; then
   ip="$(ip -4 -o addr show dev "$mgmt_if" scope global 2>/dev/null | awk 'NR==1{split($4,a,"/");print a[1]}')"
@@ -566,6 +610,7 @@ cat <<BANNER
 ======================================================================
  Discovery-OVA ${VERSION:-}
 ======================================================================
+ Platform      : $platform
  Management IP : $ip
  Operator      : $operator
 
@@ -635,7 +680,7 @@ configure_networkmanager() {
   done
   log "Management path validated on $MGMT_IF before NetworkManager conversion."
 
-  # OVA templates should use DHCP on the management NIC. This avoids baking a site-specific address into the appliance.
+  # Reusable templates should use DHCP on the management NIC. This avoids baking a site-specific address into the appliance.
   # Disable pre-existing Netplan YAML after backing it up so cloud-init/networkd definitions cannot merge with Discovery-OVA's profile.
   local f
   shopt -s nullglob
@@ -665,7 +710,7 @@ EOF
     rm -f /etc/netplan/*.discovery-ova-disabled 2>/dev/null || true
     if [[ -d "$BACKUP_STAMP_DIR/etc/netplan" ]]; then cp -a "$BACKUP_STAMP_DIR/etc/netplan/." /etc/netplan/; fi
     netplan generate || true; netplan apply || true
-    die "Network conversion failed and rollback was attempted. Continue from the VMware console."
+    die "Network conversion failed and rollback was attempted. Continue from the local or hypervisor console."
   fi
   sleep 4
 
@@ -685,7 +730,7 @@ EOF
     rm -f /etc/netplan/*.discovery-ova-disabled 2>/dev/null || true
     if [[ -d "$BACKUP_STAMP_DIR/etc/netplan" ]]; then cp -a "$BACKUP_STAMP_DIR/etc/netplan/." /etc/netplan/; fi
     netplan generate || true; netplan apply || true
-    die "Management path did not validate after conversion; rollback was attempted. Use the VMware console before retrying."
+    die "Management path did not validate after conversion; rollback was attempted. Use the local or hypervisor console before retrying."
   fi
   log "Management path validated on $MGMT_IF after NetworkManager conversion."
 
@@ -892,7 +937,7 @@ configure_diagnostics_services() {
   # LLDP is receive-only so the appliance can learn neighbors without transmitting
   # discovery frames from a passive/SPAN-connected capture interface.
   write_file /etc/default/lldpd 0644 root:root <<EOF
-# Managed by Discovery-OVA. Listen only on the appliance vNICs and do not transmit.
+# Managed by Discovery-OVA. Listen only on the appliance Ethernet interfaces and do not transmit.
 DAEMON_ARGS="-r -I $MGMT_IF,$CAPTURE_IF"
 EOF
   systemctl enable lldpd.service
@@ -3857,7 +3902,7 @@ def diagnostics():
 <div class="box">
   <h3>LLDP neighbors</h3>
   <pre>{html.escape(lldp_text)}</pre>
-  <p class="sub">lldpd is receive-only on the management and capture vNICs. VMware/vSphere may not expose upstream physical-switch LLDP frames to a guest; when LLDP frames are delivered to either vNIC, they appear here.</p>
+  <p class="sub">lldpd is receive-only on the management and capture interfaces. Virtual switches may not expose upstream physical-switch LLDP frames to a guest; delivered LLDP frames appear here.</p>
 </div>
 <div class="box"><h3>Recent iperf3 tests</h3><table><tr><th>ID</th><th>Target</th><th>Mode</th><th>Run</th><th>Started</th><th>RC</th><th>Summary</th></tr>{rows}</table></div>'''
     return page('Network Diagnostics', body)
@@ -3951,6 +3996,7 @@ def api_summary():
 def status():
     sections=[]
     cmds=[
+      ('Virtualization',['/usr/bin/systemd-detect-virt','--vm']),
       ('Addresses',['/usr/sbin/ip','-br','-4','addr']),
       ('Routes',['/usr/sbin/ip','-4','route']),
       ('Links',['/usr/sbin/ip','-details','link','show']),
@@ -4682,10 +4728,10 @@ validate() {
 seal_ova() {
   require_root
   load_conf
-  echo "This prepares the current VM as a reusable OVA template. It preserves Discovery-OVA application data and credentials."
+  echo "This prepares the current VM as a reusable VM template. It preserves Discovery-OVA application data and credentials."
   echo "After deployment of a clone, run 'sudo discovery-ova-installer rekey' if the template credential must not be shared."
   local ans
-  prompt_yes_no "Continue with OVA sealing?" N ans
+  prompt_yes_no "Continue with template sealing?" N ans
   [[ "$ans" == y ]] || { echo "Cancelled."; return 0; }
 
   install_firstboot_identity_service
@@ -4706,8 +4752,8 @@ seal_ova() {
   : > "$LOG_FILE"
   sync
   echo
-  echo "OVA seal complete. Shut the VM down now (do not boot it again before exporting)."
-  echo "In vSphere, export/clone the powered-off VM to OVF/OVA. The first clone boot regenerates SSH host keys and machine identity."
+  echo "Template seal complete. Shut the VM down now (do not boot it again before exporting)."
+  echo "Use the hypervisor's native export/clone workflow for the powered-off VM. The first clone boot regenerates SSH host keys and machine identity. If interface names change, rerun installation from the console after restoring management connectivity."
 }
 
 install_all() {
@@ -4775,9 +4821,9 @@ Discovery-OVA is ready.
 
 DNS/mDNS is optional. Core Discovery-OVA runtime, health checks and portal links do not require name resolution.
 
-VMware requirement: connect $CAPTURE_IF's vNIC to the SPAN/mirror destination port group and configure the vSphere networking layer to deliver mirrored traffic to it. The guest installer cannot configure a vSphere Distributed Switch mirror session or port-group security policy.
+Capture requirement: connect $CAPTURE_IF to a SPAN/TAP/mirror destination and configure the hypervisor or physical switch to deliver mirrored traffic. The guest installer cannot configure host-side traffic mirroring or security policy.
 
-Before exporting a reusable OVA:
+Before exporting a reusable VM template:
   sudo discovery-ova-installer validate
   sudo discovery-ova-installer seal
   # then power off and export the VM without booting it again
