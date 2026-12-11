@@ -1,0 +1,19 @@
+name: Validate installer
+on:
+  push:
+    branches: ['release/**', main]
+  pull_request:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: |
+          bash -n discovery-ova-bootstrap.sh
+          bash -n discovery-ova-install.sh
+          bash -n discovery-ova-install-v0.8.3.sh
+      - name: Verify candidate and checksum
+        run: |
+          cmp discovery-ova-install.sh discovery-ova-install-v0.8.3.sh
+          grep -E '  discovery-ova-install(-v0\.8\.3)?\.sh$' SHA256SUMS | sha256sum -c -
